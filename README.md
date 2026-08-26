@@ -1,189 +1,179 @@
 # SART Checker (Şartname Takip Sistemi)
 
-Teknofest yarışma şartnamelerini (PDF) otomatik olarak takip eden, dosya içeriğinde herhangi bir değişiklik olduğunda masaüstü bildirimi gönderen Bash script ve Systemd servisi.
+Teknofest yarışma şartnamelerini (PDF) otomatik takip eden, dosya içeriğinde en ufak değişiklik olduğunda **butonlu masaüstü bildirimi** gönderen Bash + systemd aracı. Bildirimdeki düğmeye basmanız güncel şartnameyi indirmek için yeterlidir.
+
+## Nasıl Çalışır
+
+1. `config/sources.conf` içindeki yarışma sayfaları taranır.
+2. Sayfadaki güncel PDF bağlantısı bulunur ve dosya geçici dizine indirilir.
+3. İndirilen dosyanın SHA-256 özeti, `data/hashes.txt` içindeki **referans özet** ile karşılaştırılır.
+4. Özetler farklıysa 10 saniye ekranda kalan, **“Güncelini Çek”** düğmeli bir bildirim gönderilir.
+5. Düğmeye basılırsa `update.sh` çalışır: yeni PDF `sartnameler/` içine indirilir ve referans özet güncellenir.
+6. Düğmeye basılmazsa hiçbir şey değişmez; bir sonraki kontrolde bildirim tekrar gelir.
+
+Referans için ayrı bir PDF klasörü tutulmaz — karşılaştırma tek bir özet dosyası (`data/hashes.txt`) üzerinden yapılır.
 
 ## Özellikler
 
-- **Web Scraping:** Belirtilen URL adreslerinden güncel PDF bağlantılarını otomatik olarak bulur.
-- **Akıllı İndirme:** User-Agent spoofing yöntemiyle bot korumalarını aşar.
-- **Değişiklik Tespiti:** SHA256 hash kontrolü ile dosya içeriğindeki en ufak değişikliği yakalar.
-- **Masaüstü Entegrasyonu:** `notify-send` kullanarak kritik seviyede masaüstü bildirimi gönderir.
-- **Loglama:** Yapılan işlemleri ve hataları `log/sart_checker.log` dosyasına kaydeder.
-
-## Desteklenen Sistemler ve Masaüstü Ortamları
-
-| Masaüstü Ortamı | Görüntü Sunucusu | Bildirim Altyapısı |
-|-----------------|------------------|--------------------|
-| KDE Plasma      | X11 / Wayland    | Plasma Notifications |
-| GNOME           | X11 / Wayland    | GNOME Shell built-in |
-| XFCE            | X11              | xfce4-notifyd      |
-| Hyprland        | Wayland          | dunst, mako veya swaync |
-
-## Gereksinimler ve Kurulum
-
-Sisteminize uygun paket yöneticisini kullanarak gerekli bağımlılıkları yükleyin.
-
-**Arch Linux**
-```bash
-sudo pacman -S curl grep sed awk libnotify coreutils
-
-```
-
-**Ubuntu / Debian**
-
-```bash
-sudo apt install curl libnotify-bin coreutils
-
-```
-
-**Fedora**
-
-```bash
-sudo dnf install curl libnotify coreutils
-
-```
-
-**openSUSE**
-
-```bash
-sudo zypper install curl libnotify-tools coreutils
-
-```
-
-*Not: Hyprland veya pencere yöneticisi kullananların `dunst`, `mako` veya `swaync` gibi bir bildirim sunucusuna sahip olması gerekmektedir.*
+- **Web Scraping:** Yarışma sayfasındaki güncel PDF bağlantısını otomatik bulur.
+- **Akıllı İndirme:** User-Agent taklidi ile bot korumasını aşar; indirilen içerik gerçekten PDF değilse (koruma sayfası vb.) reddeder.
+- **Değişiklik Tespiti:** SHA-256 özeti ile bayt düzeyinde değişikliği yakalar.
+- **Aksiyonlu Bildirim:** 10 sn görünen kritik bildirim + tek tıkla güncelleme düğmesi.
+- **Tek Komutla Kurulum:** `setup.sh` bağımlılık kontrolü, ilk referanslar ve systemd zamanlayıcısını halleder.
+- **Loglama:** Tüm işlemler `log/sart_checker.log` ve journald'a yazılır.
 
 ## Dizin Yapısı
 
 ```text
 sart_checker/
+├── setup.sh                # Kurulum (bağımlılık + referans + systemd)
+├── update.sh               # Güncel şartnameleri indirir, referans özetleri günceller
+├── add.sh                  # Takip listesine yeni şartname ekler
 ├── src/
-│   └── check.sh           # Ana kontrol betiği
-├── known/                 # Referans PDF dosyaları (Değişiklik buna göre kıyaslanır)
-├── recent/                # İndirilen güncel PDF dosyaları
+│   ├── check.sh            # Kontrol betiği (systemd timer bunu çağırır)
+│   └── common.sh           # Ortak fonksiyonlar/ayarlar (source edilir)
+├── config/
+│   ├── sources.conf        # Takip edilen kaynaklar: SAYFA_URL|DOSYA_ADI.pdf
+│   └── settings.conf       # Proxy, bildirim süresi, timer aralığı vb.
+├── data/
+│   └── hashes.txt          # Referans SHA-256 kayıtları (known/ klasörünün yerine geçer)
+├── sartnameler/            # Elinizdeki referans PDF kopyaları (git'e girmez)
 ├── log/
-│   └── sart_checker.log   # İşlem kayıtları
-├── sart_checker.service   # Systemd servis dosyası
-├── sart_checker.timer     # Systemd zamanlayıcı dosyası
-├── LICENSE                # Lisans dosyası
-└── README.md              # Dokümantasyon
-
+│   └── sart_checker.log    # İşlem kayıtları (git'e girmez)
+├── sart_checker.service    # systemd servis şablonu
+└── sart_checker.timer      # systemd zamanlayıcı şablonu
 ```
 
-## Yapılandırma ve Kurulum Adımları
+## Gereksinimler
 
-### 1. Yetkilendirme
+| Dağıtım | Komut |
+|---------|-------|
+| Arch Linux | `sudo pacman -S --needed curl libnotify coreutils grep sed gawk` |
+| Ubuntu / Debian | `sudo apt install curl libnotify-bin coreutils grep sed gawk` |
+| Fedora | `sudo dnf install curl libnotify coreutils grep sed gawk` |
+| openSUSE | `sudo zypper install curl libnotify-tools coreutils grep sed gawk` |
 
-Betik dosyasını çalıştırılabilir hale getirin:
+Bildirim düğmesinin görünmesi için bildirim sunucunuzun **actions** yeteneğini desteklemesi gerekir (dunst, mako, swaync, quickshell, KDE Plasma, GNOME Shell destekler). Kontrol:
 
 ```bash
-chmod +x src/check.sh
-
+gdbus call --session --dest org.freedesktop.Notifications \
+  --object-path /org/freedesktop/Notifications \
+  --method org.freedesktop.Notifications.GetCapabilities
 ```
 
-### 2. İlk Çalıştırma ve Referans Oluşturma
+### Masaüstü Desteği
 
-Sistemin çalışabilmesi için önce güncel dosyaların indirilmesi ve referans olarak tanımlanması gerekir.
+| Masaüstü | Görüntü Sunucusu | Bildirim Altyapısı |
+|----------|------------------|--------------------|
+| KDE Plasma | X11 / Wayland | Plasma Notifications |
+| GNOME | X11 / Wayland | GNOME Shell built-in |
+| XFCE | X11 | xfce4-notifyd |
+| Hyprland / Sway | Wayland | dunst, mako, swaync, quickshell |
 
-Betiği manuel olarak çalıştırın:
+## Kurulum
 
 ```bash
-./src/check.sh
-
+git clone git@github.com:alihancaliskanx/sart_checker.git
+cd sart_checker
+./setup.sh
 ```
 
-İndirilen dosyaları kontrol edin ve referans klasörüne kopyalayın:
+`setup.sh` sırasıyla şunları yapar:
+
+1. Bağımlılıkları kontrol eder, eksikse dağıtımınıza uygun kurulum komutunu yazar.
+2. `sartnameler/`, `data/`, `log/` dizinlerini oluşturur.
+3. Referans özeti olmayan şartnameleri indirip `data/hashes.txt` dosyasına kaydeder.
+4. systemd kullanıcı servisi ve zamanlayıcısını kurar, yolları otomatik ayarlar ve zamanlayıcıyı başlatır.
+
+Seçenekler:
 
 ```bash
-cp recent/*.pdf known/
-
+./setup.sh --interval 30min   # Kontrol aralığını değiştir (varsayılan 1h)
+./setup.sh --no-systemd       # Sadece dosya/referans hazırlığı yap
+./setup.sh --no-init          # İlk indirmeyi atla
+./setup.sh --uninstall        # Servis ve zamanlayıcıyı kaldır (PDF/kayıtlar durur)
 ```
 
-Bu işlemden sonra script, `recent` klasörüne inen yeni dosyaları `known` klasöründekilerle kıyaslayacaktır.
+## Kullanım
 
-### 3. Otomasyon Kurulumu (Systemd)
-
-Servis ve zamanlayıcı dosyalarını kullanıcı dizinine kopyalayın ve yapılandırın:
-
-```bash
-mkdir -p ~/.config/systemd/user
-
-cp sart_checker.service sart_checker.timer ~/.config/systemd/user/
-
-sed -i "s|ExecStart=.*|ExecStart=$(pwd)/src/check.sh|" ~/.config/systemd/user/sart_checker.service
-
-systemctl --user daemon-reload
-systemctl --user enable --now sart_checker.timer
-
-```
-
-## Kullanım ve Kontrol
-
-### Manuel Kontrol
-
-İstediğiniz zaman betiği elle çalıştırarak kontrol sağlayabilirsiniz:
+### Kontrol (referansları değiştirmez)
 
 ```bash
 ./src/check.sh
-
 ```
 
-### Servis Durumunu Kontrol Etme
-
-Zamanlayıcının ve servisin durumunu kontrol etmek için:
+### Güncelleri çek (referansları günceller)
 
 ```bash
-systemctl --user status sart_checker.timer
-systemctl --user list-timers sart_checker.timer
-
+./update.sh                     # Tüm şartnameler
+./update.sh AUV_REPORT.pdf      # Sadece belirtilenler
+./update.sh --missing           # Sadece referans kaydı olmayanlar
+./update.sh --quiet             # Bildirim gönderme
 ```
 
-### Logları İzleme
+Aynı işi bildirimdeki **“Güncelini Çek”** düğmesi de yapar.
 
-Arka planda yapılan işlemleri canlı olarak takip etmek için:
+### Yeni şartname ekleme
 
 ```bash
-tail -f log/sart_checker.log
-
+./add.sh https://www.teknofest.org/tr/yarismalar/ornek-yarisma/
+./add.sh https://www.teknofest.org/tr/yarismalar/ornek-yarisma/ ORNEK.pdf
+./add.sh --list                 # Takip edilenleri göster
+./add.sh --force <URL> [AD]     # PDF bağlantısı bulunamasa da ekle
 ```
 
-veya systemd günlükleri için:
+Dosya adı verilmezse URL'den üretilir (`.../su-alti-roket-yarismasi/` → `SU_ALTI_ROKET_YARISMASI.pdf`). `add.sh` PDF'i indirir, referans özetini kaydeder ve kaynağı `config/sources.conf` dosyasına ekler.
+
+### Takip listesinden çıkarma
 
 ```bash
-journalctl --user -u sart_checker.service -n 50
-
+# config/sources.conf içinden ilgili satırı silin, ardından:
+sed -i '/^DOSYA_ADI.pdf|/d' data/hashes.txt
+rm -f sartnameler/DOSYA_ADI.pdf
 ```
 
-## Yeni Yarışma Ekleme
+## Yapılandırma
 
-Yeni bir yarışma eklemek için `src/check.sh` dosyasını açın ve `SOURCES` dizisine ilgili yarışmanın sayfa URL'sini ve kaydedilecek dosya adını ekleyin.
+`config/settings.conf`:
 
-Format:
-`"URL_ADRESI|KAYDEDILECEK_DOSYA_ADI.pdf"`
+| Ayar | Varsayılan | Açıklama |
+|------|-----------|----------|
+| `PROXY` | `""` | Boşsa doğrudan bağlanır. Örn: `http://192.168.49.1:8000` |
+| `NOTIFY_TIMEOUT_MS` | `10000` | Bildirimin ekranda kalma süresi (10 sn) |
+| `NOTIFY_MAX_WAIT_SEC` | `90` | Butonlu bildirimde en fazla bekleme süresi |
+| `NOTIFY_ACTION_LABEL` | `Güncelini Çek` | Bildirim düğmesinin yazısı |
+| `TIMER_INTERVAL` | `1h` | Kontrol aralığı (`setup.sh` kullanır) |
+| `CURL_PAGE_TIMEOUT` | `30` | Sayfa indirme zaman aşımı (sn) |
+| `CURL_PDF_TIMEOUT` | `120` | PDF indirme zaman aşımı (sn) |
 
-Örnek:
+Aralığı değiştirdikten sonra `./setup.sh --interval <süre>` çalıştırın.
+
+## İzleme
 
 ```bash
-SOURCES=(
-    "[https://www.teknofest.org/tr/yarismalar/ornek-yarisma/](https://www.teknofest.org/tr/yarismalar/ornek-yarisma/)|ORNEK_SARTNAME.pdf"
-)
-
+systemctl --user list-timers sart_checker.timer   # Sıradaki kontrol
+systemctl --user status sart_checker.service      # Son çalışma durumu
+journalctl --user -u sart_checker.service -n 50   # systemd günlükleri
+tail -f log/sart_checker.log                      # Canlı log
+./add.sh --list                                   # Takip listesi + referans özetler
 ```
 
-## Çalışma Mantığı
+## Sorun Giderme
 
-1. Belirtilen web sayfasının HTML içeriği çekilir.
-2. Sayfa içerisindeki güncel PDF bağlantısı (regex ile) tespit edilir.
-3. PDF dosyası indirilerek `recent/` dizinine kaydedilir.
-4. İndirilen dosyanın SHA-256 özeti, `known/` dizinindeki referans dosya ile karşılaştırılır.
-5. Özetler farklıysa, dosya değişmiş demektir ve masaüstü bildirimi gönderilir.
-6. Özetler aynıysa işlem sonlandırılır.
+| Belirti | Çözüm |
+|---------|-------|
+| “Sayfaya erişilemedi” | `config/settings.conf` içindeki `PROXY` değerini kontrol edin; erişilemeyen bir proxy tanımlıysa boşaltın. |
+| “İndirilen içerik PDF değil” | Site bot koruması döndürmüş olabilir; bir süre sonra tekrar deneyin. |
+| Bildirim gelmiyor | Bildirim sunucusu çalışıyor mu bakın; `notify-send test` deneyin. systemd'den çalışırken `DBUS_SESSION_BUS_ADDRESS` betik tarafından otomatik ayarlanır. |
+| Bildirimde düğme yok | Bildirim sunucunuz `actions` yeteneğini desteklemiyor olabilir (yukarıdaki `gdbus` komutuyla bakın). Bu durumda `./update.sh` ile elle güncelleyin. |
+| Sürekli “değişiklik” bildirimi | Düğmeye basmadıysanız referans güncellenmez. `./update.sh` ile referansı güncelleyin. |
 
 ## Devre Dışı Bırakma
 
-Servisi durdurmak ve otomatik başlatmayı kapatmak için:
-
 ```bash
-systemctl --user stop sart_checker.timer
-systemctl --user disable sart_checker.timer
-
+./setup.sh --uninstall
 ```
+
+## Lisans
+
+[MIT](LICENSE)

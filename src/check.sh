@@ -1,177 +1,121 @@
 #!/usr/bin/env bash
+# sart_checker — şartname değişiklik kontrolü.
+# Kaynakları tarar, indirdiği PDF'in SHA256 özetini data/hashes.txt içindeki
+# referans özetle karşılaştırır. Değişiklik varsa butonlu bildirim gönderir;
+# butona basılırsa update.sh ile güncel sürüm çekilir.
+#
+# Bu betik referans kayıtlarını KENDİLİĞİNDEN güncellemez (ilk kayıt hariç).
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-KNOWN_DIR="$PROJECT_DIR/known"
-RECENT_DIR="$PROJECT_DIR/recent"
-LOG_DIR="$PROJECT_DIR/log"
-LOG_FILE="$LOG_DIR/sart_checker.log"
-LOG_PREFIX="[sart_checker]"
-
-USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-
-SOURCES=(
-    "https://www.teknofest.org/tr/yarismalar/insansiz-su-alti-sistemleri-yarismasi/|AUV_REPORT.pdf"
-    "https://www.teknofest.org/tr/yarismalar/insansiz-deniz-araci-yarismasi/|USV_REPORT.pdf"
-    "https://www.teknofest.org/tr/yarismalar/su-alti-roket-yarismasi/|AUR_REPORT.pdf"
-)
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
-
-log_info()  { echo -e "${GREEN}$LOG_PREFIX [INFO]  $(date '+%Y-%m-%d %H:%M:%S') — $*${NC}" | tee -a "$LOG_FILE"; }
-log_warn()  { echo -e "${YELLOW}$LOG_PREFIX [WARN]  $(date '+%Y-%m-%d %H:%M:%S') — $*${NC}" | tee -a "$LOG_FILE"; }
-log_error() { echo -e "${RED}$LOG_PREFIX [ERROR] $(date '+%Y-%m-%d %H:%M:%S') — $*${NC}" | tee -a "$LOG_FILE"; }
-
-check_deps() {
-    local deps=(curl grep sha256sum sed awk notify-send)
-    for cmd in "${deps[@]}"; do
-        if ! command -v "$cmd" &>/dev/null; then
-            log_error "'$cmd' komutu bulunamadı. Lütfen yükleyin."
-            exit 1
-        fi
-    done
-}
-
-setup_display_env() {
-    [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && return 0
-
-    local uid
-    uid="$(id -u)"
-
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
-
-    if [[ -z "${DISPLAY:-}" ]]; then
-        local x_sock
-        x_sock=$(find /tmp/.X11-unix -name "X*" -type s 2>/dev/null | sort | head -n 1)
-        if [[ -n "$x_sock" ]]; then
-            export DISPLAY=":$(basename "$x_sock" | sed 's/X//')"
-        else
-            export DISPLAY=":0"
-        fi
-    fi
-    
-    if [[ -z "${XAUTHORITY:-}" ]]; then
-         local xauth_file
-         xauth_file=$(find "/run/user/$uid/" -name "xauth_*" 2>/dev/null | head -n 1) # KDE genelde burada tutar
-         if [[ -n "$xauth_file" ]]; then
-             export XAUTHORITY="$xauth_file"
-         elif [[ -f "$HOME/.Xauthority" ]]; then
-             export XAUTHORITY="$HOME/.Xauthority"
-         fi
-    fi
-}
-
-send_notification() {
-    local title="$1"
-    local body="$2"
-    
-    if notify-send --urgency=critical --app-name="sart_checker" --icon=dialog-warning "$title" "$body"; then
-        log_info "Bildirim gönderildi: $title"
-    else
-        log_warn "Bildirim gönderilemedi (DBUS/DISPLAY sorunu olabilir)."
-    fi
-}
+TMP_DIR=""
+cleanup() { [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"; }
+trap cleanup EXIT
 
 main() {
-    check_deps
-    setup_display_env
-    mkdir -p "$RECENT_DIR" "$LOG_DIR" "$KNOWN_DIR"
+  check_deps curl grep sed awk sha256sum notify-send || exit 1
+  setup_display_env
+  ensure_dirs
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sart_checker.XXXXXX")"
 
-    log_info "Tarama başlatılıyor..."
+  log_info "Tarama başlatılıyor... ($(source_count) kaynak)"
 
-    local changed_files=()
-    local error_files=()
+  local changed=() errors=() first_seen=()
 
-    for entry in "${SOURCES[@]}"; do
-        local url="${entry%%|*}"
-        local filename="${entry##*|}"
-        local recent_file="$RECENT_DIR/$filename"
-        local known_file="$KNOWN_DIR/$filename"
+  while IFS='|' read -r url name; do
+    [[ -n "$url" && -n "$name" ]] || continue
+    log_info "Kontrol ediliyor: $name ($url)"
 
-        log_info "Kontrol ediliyor: $filename ($url)"
+    local pdf_url rc
+    pdf_url="$(find_pdf_url "$url")" && rc=0 || rc=$?
+    if ((rc != 0)); then
+      case $rc in
+        1) log_error "Sayfaya erişilemedi: $url" ;;
+        2) log_warn  "Sayfada PDF bağlantısı bulunamadı: $url" ;;
+      esac
+      errors+=("$name")
+      continue
+    fi
+    log_info "PDF bulundu: $pdf_url"
 
-        local html_content
-        if ! html_content=$(curl -sL -A "$USER_AGENT" --max-time 30 --retry 2 "$url"); then
-            log_error "Erişim hatası: $url"
-            error_files+=("$filename")
-            continue
-        fi
+    local tmp_pdf="$TMP_DIR/$name"
+    download_pdf "$pdf_url" "$tmp_pdf" && rc=0 || rc=$?
+    if ((rc != 0)); then
+      case $rc in
+        1) log_error "İndirme başarısız: $pdf_url" ;;
+        2) log_error "İndirilen dosya boş: $name" ;;
+        3) log_error "İndirilen içerik PDF değil (bot koruması olabilir): $name" ;;
+      esac
+      errors+=("$name")
+      continue
+    fi
 
-        local pdf_url=""
-        
-        pdf_url=$(echo "$html_content" | grep -oP 'href=[\"'"'"']\K[^\"'"'"']+/media/upload/[^\"'"'"']+\.pdf' | head -n 1 || true)
-        
-        if [[ -z "$pdf_url" ]]; then
-             pdf_url=$(echo "$html_content" | grep -oP 'href=[\"'"'"']\K[^\"'"'"']+\.pdf' | head -n 1 || true)
-        fi
+    local new_hash known_hash
+    new_hash="$(hash_of "$tmp_pdf")"
 
-        if [[ -z "$pdf_url" ]]; then
-            log_warn "PDF linki sayfada bulunamadı! ($url)"
-            error_files+=("$filename")
-            continue
-        fi
+    if ! known_hash="$(get_known_hash "$name")"; then
+      # Kaydı olmayan yeni kaynak: mevcut sürüm referans olarak alınır.
+      mv -f "$tmp_pdf" "$PDF_DIR/$name"
+      set_known_hash "$name" "$new_hash"
+      log_warn "Referans kaydı yoktu, mevcut sürüm referans alındı: $name"
+      first_seen+=("$name")
+      continue
+    fi
 
-        if [[ "$pdf_url" == /* ]]; then
-            pdf_url="https://www.teknofest.org${pdf_url}"
-        elif [[ "$pdf_url" != http* ]]; then
-             pdf_url="https://www.teknofest.org/${pdf_url}"
-        fi
-
-        log_info "PDF Bulundu: $pdf_url"
-
-        if ! curl -sL -A "$USER_AGENT" --max-time 60 --retry 2 -o "$recent_file" "$pdf_url"; then
-            log_error "İndirme başarısız: $pdf_url"
-            error_files+=("$filename")
-            continue
-        fi
-
-        if [[ ! -s "$recent_file" ]]; then
-             log_error "İndirilen dosya 0 byte: $filename"
-             error_files+=("$filename")
-             rm -f "$recent_file"
-             continue
-        fi
-
-        if [[ ! -f "$known_file" ]]; then
-            log_warn "Referans dosya ($filename) 'known/' klasöründe yok. İlk kez çalışıyor olabilir."
-            log_info "Lütfen '$recent_file' dosyasını inceleyip '$known_file' olarak kaydedin."
-            continue
-        fi
-
-        local hash_known
-        local hash_recent
-        hash_known=$(sha256sum "$known_file" | awk '{print $1}')
-        hash_recent=$(sha256sum "$recent_file" | awk '{print $1}')
-
-        if [[ "$hash_known" != "$hash_recent" ]]; then
-            log_warn "⚠️ DEĞİŞİKLİK TESPİT EDİLDİ: $filename"
-            changed_files+=("$filename")
-        else
-            log_info "Dosya güncel: $filename"
-        fi
-    done
-
-    if [[ ${#changed_files[@]} -gt 0 ]]; then
-        local msg_list=$(printf ", %s" "${changed_files[@]}")
-        msg_list="${msg_list:2}"
-        
-        send_notification "⚠️ Şartname Değişikliği Tespit Edildi!" "Değişen dosyalar: $msg_list\nLütfen 'known/' klasörünü güncelleyin."
-        log_warn "DEĞİŞENLER: $msg_list"
+    if [[ "$new_hash" != "$known_hash" ]]; then
+      log_warn "⚠️ DEĞİŞİKLİK TESPİT EDİLDİ: $name"
+      log_warn "   referans: ${known_hash:0:16}…  güncel: ${new_hash:0:16}…"
+      changed+=("$name")
     else
-        log_info "Hiçbir değişiklik tespit edilmedi."
+      log_info "Dosya güncel: $name"
+      # Yerel kopya silinmişse referans özet değişmeden geri koyalım.
+      [[ -f "$PDF_DIR/$name" ]] || { mv -f "$tmp_pdf" "$PDF_DIR/$name"; log_info "Yerel kopya yeniden oluşturuldu: $name"; }
     fi
+  done < <(read_sources)
 
-    if [[ ${#error_files[@]} -gt 0 ]]; then
-        local err_list=$(printf ", %s" "${error_files[@]}")
-        log_error "Hata alınan dosyalar: ${err_list:2}"
-    fi
+  if ((${#first_seen[@]})); then
+    log_info "İlk kez kaydedilenler: $(join_list "${first_seen[@]}")"
+  fi
 
-    log_info "İşlem tamamlandı."
+  if ((${#errors[@]})); then
+    log_error "Hata alınan kaynaklar: $(join_list "${errors[@]}")"
+  fi
+
+  if ((${#changed[@]})); then
+    local list; list="$(join_list "${changed[@]}")"
+    log_warn "DEĞİŞENLER: $list"
+    handle_change "$list" "${changed[@]}"
+  else
+    log_info "Hiçbir değişiklik tespit edilmedi."
+  fi
+
+  log_info "İşlem tamamlandı."
 }
 
-main
+join_list() { local IFS=', '; printf '%s' "$*"; }
+
+# Değişiklik bildirimi + "Güncelini Çek" butonu.
+handle_change() {
+  local list="$1"; shift
+  local body="Değişen şartname(ler): ${list}
+
+Güncel sürümü indirmek için bildirimdeki \"${NOTIFY_ACTION_LABEL}\" düğmesine bas.
+(Elle: ${PROJECT_DIR}/update.sh)"
+
+  local action; action="$(notify_action "⚠️ Şartname Değişikliği Tespit Edildi!" "$body" "$NOTIFY_ACTION_LABEL")"
+
+  if [[ "$action" == "update" ]]; then
+    log_info "Bildirim düğmesine basıldı — güncel sürümler indiriliyor."
+    if "$PROJECT_DIR/update.sh" --quiet "$@"; then
+      notify normal document-save "✅ Şartnameler Güncellendi" "Güncellenen: ${list}
+Konum: ${PDF_DIR}"
+    else
+      notify critical dialog-error "❌ Güncelleme Başarısız" "Ayrıntılar için: ${LOG_FILE}"
+    fi
+  else
+    log_info "Bildirim düğmesine basılmadı; referans kayıtları değiştirilmedi."
+  fi
+}
+
+main "$@"

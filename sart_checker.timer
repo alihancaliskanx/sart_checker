@@ -3,7 +3,8 @@ Description=Teknofest Sartname Kontrolu Zamanlayicisi
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=1h
+OnUnitActiveSec=__INTERVAL__
+AccuracySec=1min
 Persistent=true
 
 [Install]

@@ -1,3 +1,9 @@
+# İndirilen şartname PDF'leri (yerel referans kopyalar)
+sartnameler/
+
+# Loglar
 log/
-known/
-recent/
+
+# Geçici dosyalar
+*.tmp
+*.swp
